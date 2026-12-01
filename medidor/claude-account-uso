@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""claude-account uso: consumo por conta, soma das contas e ranking por projeto.
+
+Somente leitura. Saída TOON no stdout. Exit 0 sucesso, 1 erro de execução,
+2 erro de uso (flag ou argumento desconhecido).
+"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import medidor  # noqa: E402
+
+FRESCO_CACHE_S = 900
+
+AJUDA = """uso: claude-account uso [--help]
+Mostra, sem alterar nada: % de 7d e reset de cada conta, se ela chega a 100% antes
+do reset no ritmo das últimas 6 h, a soma das contas (do cota-vigia) e os 5
+projetos que mais gastaram nas últimas 5 h e no dia.
+O ranking de projetos é proporção de tokens, não % da cota.
+Exemplos (examples):
+  claude-account uso
+Exit: 0 sucesso, 1 erro, 2 erro de uso."""
+
+
+def hhmm(ts):
+    return time.strftime("%d/%m %H:%M", time.localtime(ts))
+
+
+def tabela(nome, campos, linhas):
+    out = [f"{nome}[{len(linhas)}]{{{','.join(campos)}}}:"]
+    out += ["  " + ",".join("" if v is None else str(v) for v in l) for l in linhas]
+    return out
+
+
+def secao_contas(contas, ativa):
+    linhas = []
+    for nome, c in contas.items():
+        esgota = "?" if c["esgota"] is None else ("sim" if c["esgota"] else "nao")
+        linhas.append([
+            nome + ("*" if nome == ativa else ""),
+            "" if c["pct"] is None else f"{c['pct']:g}",
+            "" if not c["reset"] else hhmm(c["reset"]),
+            "" if c["ritmo_pp_h"] is None else c["ritmo_pp_h"],
+            esgota,
+            c["dia"] or "",
+            c["estado"],
+        ])
+    return tabela("contas", ["conta", "uso_7d_pct", "reset_7d", "ritmo_pp_h", "esgota_antes_do_reset", "esgota_em", "estado"], linhas)
+
+
+def secao_soma(soma):
+    if soma is None:
+        return ["soma: indisponível (cota-vigia.log ausente ou com mais de 20 min)"]
+    seca = "mais de 96" if soma["seca_h"] is None else f"{soma['seca_h']:g}"
+    return [
+        "soma:",
+        f"  fonte: cota-vigia.log das {hhmm(soma['em'])}",
+        f"  livre_semanas: {soma['livre']:g}",
+        f"  ritmo_semanas_por_dia: {soma['ritmo_dia']:g}",
+        f"  seca_em_h: {seca}",
+        "  regra: teto de 97% por conta, sem as vetadas e as em quarentena (conta do cota-vigia, não recalculada aqui)",
+    ]
+
+
+def secao_projetos(agora):
+    arq = Path(os.environ.get("GLINT_USO_FILE") or Path.home() / ".claude" / ".cache" / "uso-por-projeto.json")
+    dados = medidor.ler_json(arq)
+    if not dados or not isinstance(dados.get("gerado_em"), (int, float)):
+        return ["projetos: indisponível (rode o agregador; sem uso-por-projeto.json)"]
+    idade_min = (agora - dados["gerado_em"]) / 60
+    if idade_min > FRESCO_CACHE_S / 60:
+        return [f"projetos: indisponível (cache com {idade_min:.0f} min; o agregador do launchd parou?)"]
+    out = ["projetos:", f"  gerado: {hhmm(dados['gerado_em'])}", f"  metrica: {dados.get('metrica', '')}"]
+    for chave, rotulo in (("janela_5h", "ultimas_5h"), ("janela_dia", "dia")):
+        j = dados.get(chave) or {}
+        linhas = [[p["projeto"], p["tokens"], p["pct_tokens"]] for p in j.get("projetos", [])]
+        out.append(f"  total_tokens_{rotulo}: {j.get('total_tokens', 0)}")
+        out += ["  " + l for l in tabela(f"top_{rotulo}", ["projeto", "tokens", "pct_dos_tokens"], linhas)]
+    return out
+
+
+def main(argv):
+    if argv in (["--help"], ["-h"]):
+        print(AJUDA)
+        return 0
+    if argv:
+        print(f"error: argumento desconhecido: {argv[0]}\ncode: USO\nhelp: claude-account uso [--help]")
+        return 2
+    agora = time.time()
+    cfg = medidor.cfg_dir()
+    if not (cfg / "measure.json").exists():
+        print("error: measure.json ausente, o autoswitch nunca mediu\ncode: SEM_MEDIDA\nhelp: claude-account measure")
+        return 1
+    try:
+        contas = medidor.calcula_contas(cfg, agora)
+        ativa = (cfg / "active").read_text().strip() if (cfg / "active").exists() else ""
+        saida = [f"ativa: {ativa or 'desconhecida'}"]
+        saida += secao_contas(contas, ativa)
+        saida += secao_soma(medidor.soma_vigia(cfg, agora))
+        saida += secao_projetos(agora)
+    except Exception as e:
+        print(f"error: {e!r}\ncode: EXEC")
+        return 1
+    saida += [
+        "help[2]:",
+        "  * marca a conta ativa; esgota_antes_do_reset = chega a 100% antes do reset de 7d no ritmo das últimas 6 h",
+        "  claude-account status  (detalhe de cada conta)",
+    ]
+    print("\n".join(saida))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

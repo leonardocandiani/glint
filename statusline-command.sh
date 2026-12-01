@@ -430,6 +430,25 @@ if [ -f "$latest_file" ]; then
   [[ "$latest_ts" = <-> ]] || latest_ts=0
 fi
 now_ts=$(date +%s)
+
+# Medidor inteligente: medidor.json (escrito de 5 em 5 min pelo agregador do
+# launchd, ver medidor/) traz o veredito da conta pelo ritmo das ultimas 6 h e o
+# horizonte da soma das contas. A barra so le esse arquivo pequeno. Ausente, velho
+# (mais de 12 min) ou sem a conta: nada muda e vale a reserva de sempre.
+medidor_file="${GLINT_MEDIDOR_FILE:-$CACHE_DIR/medidor.json}"
+med_res=""; med_dia=""; med_soma=""
+if [ -n "$account" ] && [ -f "$medidor_file" ]; then
+  eval $(jq -r --arg a "$account" --argjson now "$now_ts" '
+    def fresco($t; $s): ($t | type) == "number" and ($now - $t) >= 0 and ($now - $t) < $s;
+    if fresco(.gerado_em; 720) then
+      (.contas[$a] // {}) as $c |
+      (if ($c.reserva | type) == "number" and ($c.esgota == true or $c.reserva < 25)
+        then "med_res=" + ($c.reserva | tostring) else "" end),
+      (if $c.esgota == true and ($c.dia | type) == "string" then "med_dia=" + ($c.dia | @sh) else "" end),
+      (if fresco(.soma.em; 1200) and (.soma.seca_h | type) == "number" and .soma.seca_h < 48
+        then "med_soma=" + (.soma.seca_h | floor | tostring) else "" end)
+    else "" end' "$medidor_file" 2>/dev/null)
+fi
 if [ -z "$latest" ] || [ $((now_ts - ${latest_ts:-0})) -gt 1800 ] && [ ! -f "$latest_file.lock" ]; then
   ( touch "$latest_file.lock"
     lv=$(curl -s --max-time 8 https://registry.npmjs.org/@anthropic-ai/claude-code/latest | jq -r '.version // empty' 2>/dev/null)
@@ -567,6 +586,10 @@ reserva_janela() {  # <pct> <resets_at> <win_s> [1=mistura ritmo recente] -> REP
 }
 reserva_janela "$rl5" "$r5" 18000 1; res5="$REPLY"
 reserva_janela "$rl7" "$r7" 604800; res7="$REPLY"
+# Ritmo das ultimas 6 h: quando o medidor tem veredito abaixo de 25 (ou a conta
+# esgota antes do reset), ele substitui a reserva de 7d, porque e o mesmo ritmo que
+# da o dia mostrado ao lado. De 25 pra cima fica a reserva de sempre.
+if [[ "$med_res" = (-|)<-> ]]; then res7=$med_res; fi
 reserva=""; risco=""
 if [ -n "$res5" ]; then reserva=$res5; risco=5h; fi
 if [ -n "$res7" ] && { [ -z "$reserva" ] || [ "$res7" -lt "$reserva" ]; }; then reserva=$res7; risco=7d; fi
@@ -598,9 +621,16 @@ push_window() {  # <label> <pct> <resets_at> <reserva>
 part_account() { [ -n "$account" ] && { _push "${C_MARK}${BOLD}" "${acct_mark} "; _push "$NB" ""; } }
 
 part_pace() {
-  [ -n "$GAUGE" ] || return 0
-  if [ "$reserva" -ge 0 ]; then _push "$GAUGE_C" "${GAUGE}  +${reserva}%"
-  else _push "$GAUGE_C" "${GAUGE}  −${reserva#-}%"; fi
+  if [ -n "$GAUGE" ]; then
+    if [ "$reserva" -ge 0 ]; then _push "$GAUGE_C" "${GAUGE}  +${reserva}%"
+    else _push "$GAUGE_C" "${GAUGE}  −${reserva#-}%"; fi
+    [ "$risco" = 7d ] && [ -n "$med_dia" ] && _push "$GAUGE_C" " ${med_dia}"
+  fi
+  # Horizonte da soma das contas (so abaixo de 48 h): vermelho abaixo de 24 h.
+  if [[ "$med_soma" = <-> ]]; then
+    local sc="\033[38;2;255;214;10m"; [ "$med_soma" -lt 24 ] && sc="\033[38;2;255;69;58m"
+    _push "$sc" "  ${med_soma}h"
+  fi
 }
 
 part_win5h() { push_window 5h "$rl5" "$r5" "$res5"; }
