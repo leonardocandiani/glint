@@ -219,6 +219,33 @@ page:
 `statusline-command.sh --parts` lists every part id with what it draws, and
 `--default-config` prints the factory layout.
 
+## Usage meter (optional)
+
+The pace gauge reads the 7d window as an average since the window opened, so an
+account that burned most of its quota early still looks fine later, and the sum
+of several accounts can run dry long before any single bar says so. The meter
+adds two things, both read from one small file (`~/.claude/.cache/medidor.json`):
+
+- when the active account reaches 100% before its 7d reset at the pace of the
+  last 6 hours, the gauge shows that pace's reserve and the day it runs out
+  (`−8% 03/12`); a pace-based reserve under 25 also replaces the old one;
+- when the sum of all accounts runs dry in under 48 h, the bar ends the pace
+  part with the horizon (`30h`, red under 24 h).
+
+Missing, unreadable or older than 12 minutes, the file is ignored and the bar
+behaves exactly as before. The data comes from `claude-account` (`measure.json`,
+`autoswitch.log`, `cota-vigia.log`); nothing here calls a model.
+
+```
+medidor/agregador.py            every 5 min (launchd): writes medidor.json and uso-por-projeto.json
+medidor/medidor.py              the per-account math (6 h mean pace, reset-aware)       
+medidor/claude-account-uso      `claude-account uso`: accounts, sum, top 5 projects (TOON)
+medidor/com.leo.glint-medidor.plist
+```
+
+The per-project ranking counts input + output + cache-creation tokens and is a
+share of tokens, not a share of the quota. Tests: `python3 -m unittest discover -s tests`.
+
 ## Configuration
 
 Tuning lives in two places: one env var for behavior, and a handful of constants at the top of the script for looks.
